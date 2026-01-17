@@ -1,0 +1,150 @@
+package no.uio.ifi.in2000.team54.ui.managesolararray
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import no.uio.ifi.in2000.team54.data.building.BuildingRepository
+import no.uio.ifi.in2000.team54.data.shared.ISunSaverRepository
+import no.uio.ifi.in2000.team54.domain.SolarArray
+import no.uio.ifi.in2000.team54.model.building.Address
+import no.uio.ifi.in2000.team54.model.building.MapRoofSection
+import no.uio.ifi.in2000.team54.model.building.Pos
+import javax.inject.Inject
+
+@HiltViewModel
+class ManageSolarArrayViewModel @Inject constructor(
+    private val buildingRepository: BuildingRepository,
+    private val sunSaverRepository: ISunSaverRepository
+) : ViewModel() {
+
+    // allows us to access the value of the current solar array object, and keep the viewmodel updated on any changes
+    // used only when we update
+    private val _currentSolarArray = MutableStateFlow<SolarArray?>(null)
+    val currentSolarArray: StateFlow<SolarArray?> = _currentSolarArray.asStateFlow()
+
+    private val _mapAddress = MutableStateFlow(
+        AddressState(null)
+    )
+    private val _mapSearchAddress = MutableStateFlow(
+        SearchAddressState("")
+    )
+
+    val mapAddress: StateFlow<AddressState> = _mapAddress.asStateFlow()
+    val mapSearchAddress: StateFlow<SearchAddressState> = _mapSearchAddress.asStateFlow()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val mapRoofSections = _mapAddress
+        .filter { state -> state.address != null }
+        .mapLatest { state ->
+            try {
+                // we know the address isn't null here because we filter out all null addresses above
+                MapRoofSectionsState(buildingRepository.getRoofSections(state.address!!), false)
+            } catch (e: Exception) {
+                delay(1000) // delayed so that the Building API gets time to respond
+                // if it fails to get the roof information, don't display any in the map
+                MapRoofSectionsState(emptyList(), true)
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Lazily,
+            initialValue = MapRoofSectionsState(emptyList(), false)
+        )
+
+    @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
+    val mapSearchAddressSuggestions = _mapSearchAddress
+        .debounce(250)
+        .mapLatest { state ->
+            val suggestions = buildingRepository.getAddressSuggestions(state.query)
+            AddressSuggestionsState(suggestions)
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Lazily,
+            initialValue = AddressSuggestionsState(emptyList())
+        )
+
+    fun setMapAddress(address: Address) {
+        _mapAddress.value = _mapAddress.value.copy(
+            address = address
+        )
+    }
+
+    fun setSearchAddress(query: String) {
+        _mapSearchAddress.value = _mapSearchAddress.value.copy(
+            query = query
+        )
+    }
+
+    // used in SearchField method, and it allows the ui to remember the map address when navigating between screens
+    fun updateSolarArrayAddress(solarArray: SolarArray?) {
+        // Update the search address when selecting a solar array to edit
+        val pos: Pos = Pos.fromPoint(solarArray?.coordinates!!.toPoint())
+        queryAddressAtPos(pos)
+        _mapSearchAddress.value = SearchAddressState(solarArray.address)
+    }
+
+    fun addSolarArray(newSolarArray: SolarArray) {
+        viewModelScope.launch {
+            sunSaverRepository.addSolarArray(newSolarArray)
+        }
+    }
+
+    fun queryAddressAtPos(pos: Pos) {
+        viewModelScope.launch {
+            val address = buildingRepository.getNearestAddressToPos(pos) ?: return@launch
+            setSearchAddress(address.toFormatted())
+            setMapAddress(address)
+        }
+    }
+
+    // To Update the roof sections and other values when user edits
+    fun updateSolarArray(newSolarArray: SolarArray) {
+        viewModelScope.launch {
+            sunSaverRepository.updateSolarArray(newSolarArray)
+        }
+    }
+
+    fun getSolarArray(id: Long) {
+        viewModelScope.launch {
+            _currentSolarArray.value = sunSaverRepository.getAllSolarArrays()
+                .filter { it.isNotEmpty() }
+                .first()
+                .find { it.id == id }
+        }
+    }
+
+    fun resetUpdSolarArray() {
+        _currentSolarArray.value = null
+    }
+}
+
+data class AddressState(
+    val address: Address?,
+)
+
+data class MapRoofSectionsState(
+    val roofSections: List<MapRoofSection>,
+    val isError: Boolean
+)
+
+data class SearchAddressState(
+    val query: String
+)
+
+data class AddressSuggestionsState(
+    val suggestions: List<Address>
+)
